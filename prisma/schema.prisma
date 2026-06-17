@@ -1,0 +1,388 @@
+// Prisma schema — Мирамэль (auth-focused subset)
+// See miramel-architecture.docx for the full data model; only the tables
+// needed for authentication / profile are defined here for now.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  client
+  seller
+  admin
+
+  @@map("role")
+}
+
+enum RedemptionLimit {
+  none
+  percent
+  fixed
+
+  @@map("redemption_limit")
+}
+
+enum PushAudienceType {
+  all
+  group
+  manual
+  auto_burn
+
+  @@map("push_audience_type")
+}
+
+enum MessageChannel {
+  sms
+  email
+
+  @@map("message_channel")
+}
+
+enum MessageType {
+  login_code
+  service
+  access_recovery
+
+  @@map("message_type")
+}
+
+enum MessageStatus {
+  pending
+  delivered
+  error
+
+  @@map("message_status")
+}
+
+enum BonusTransactionType {
+  earn
+  spend
+  burn
+  adjustment
+
+  @@map("bonus_transaction_type")
+}
+
+enum BonusTransactionDirection {
+  credit
+  debit
+
+  @@map("bonus_transaction_direction")
+}
+
+enum SiteOrderStatus {
+  new
+  in_progress
+  completed
+
+  @@map("site_order_status")
+}
+
+model Location {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String   @db.VarChar(200)
+  address   String?
+  isActive  Boolean  @default(true) @map("is_active")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  users             User[]
+  bonusTransactions BonusTransaction[]
+
+  @@map("locations")
+}
+
+model LoyaltyGroup {
+  id                   String           @id @default(uuid()) @db.Uuid
+  name                 String           @db.VarChar(100)
+  cashbackPct          Decimal          @map("cashback_pct") @db.Decimal(5, 2)
+  bonusLifetimeDays    Int              @map("bonus_lifetime_days")
+  redemptionLimit      RedemptionLimit  @default(none) @map("redemption_limit")
+  redemptionValue      Decimal?         @map("redemption_value") @db.Decimal(10, 2)
+  descriptionForClient String?          @map("description_for_client")
+  sortOrder            Int              @default(0) @map("sort_order")
+  createdAt            DateTime         @default(now()) @map("created_at")
+
+  clients       ClientLoyalty[]
+  pushCampaigns PushCampaign[]
+
+  @@map("loyalty_groups")
+}
+
+// Единая таблица для всех ролей: клиентов, продавцов и администраторов.
+// Хотя бы одно из phone / email / login должно быть заполнено
+// (проверяется на уровне приложения).
+model User {
+  id          String   @id @default(uuid()) @db.Uuid
+  role        Role
+  name        String   @db.VarChar(200)
+  phone       String?  @unique @db.VarChar(20)
+  email       String?  @unique @db.VarChar(200)
+  login       String?  @unique @db.VarChar(100)
+  passwordHash String? @map("password_hash")
+  qrToken     String?  @unique @map("qr_token") @db.VarChar(64)
+  qrUpdatedAt DateTime? @map("qr_updated_at")
+  isActive    Boolean  @default(true) @map("is_active")
+  locationId  String?  @map("location_id") @db.Uuid
+  pushToken   String?  @map("push_token")
+  pushEnabled Boolean  @default(false) @map("push_enabled")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  location      Location?      @relation(fields: [locationId], references: [id])
+  clientLoyalty ClientLoyalty?
+  refreshTokens RefreshToken[]
+  actionLogs    ActionLog[]
+
+  groupChangesMade     ClientLoyalty[]    @relation("GroupChangedBy")
+  siteContentEdits     SiteContent[]      @relation("SiteContentUpdatedBy")
+  assignedSiteOrders   SiteOrder[]        @relation("SiteOrderAssignedTo")
+  loyaltyRulesEdits    LoyaltyRules[]     @relation("LoyaltyRulesUpdatedBy")
+  bonusTransactions     BonusTransaction[]  @relation("BonusTransactionClient")
+  performedTransactions BonusTransaction[]  @relation("BonusTransactionPerformedBy")
+  notifications         Notification[]
+  pushCampaignsSent     PushCampaign[]      @relation("PushCampaignSentBy")
+
+  @@map("users")
+}
+
+// Связь клиента с группой и текущий бонусный баланс.
+model ClientLoyalty {
+  id              String    @id @default(uuid()) @db.Uuid
+  userId          String    @unique @map("user_id") @db.Uuid
+  groupId         String?   @map("group_id") @db.Uuid
+  balance         Int       @default(0)
+  lifetimeEarned  Int       @default(0) @map("lifetime_earned")
+  lifetimeSpent   Int       @default(0) @map("lifetime_spent")
+  lifetimeBurned  Int       @default(0) @map("lifetime_burned")
+  groupChangedAt  DateTime? @map("group_changed_at")
+  groupChangedBy  String?   @map("group_changed_by") @db.Uuid
+
+  user          User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  group         LoyaltyGroup? @relation(fields: [groupId], references: [id])
+  changedByUser User?         @relation("GroupChangedBy", fields: [groupChangedBy], references: [id])
+
+  @@map("client_loyalty")
+}
+
+// Журнал бонусных операций: начисления, списания, сгорания и корректировки.
+model BonusTransaction {
+  id             String                    @id @default(uuid()) @db.Uuid
+  clientId       String                    @map("client_id") @db.Uuid
+  type           BonusTransactionType
+  direction      BonusTransactionDirection
+  amount         Int
+  balanceAfter   Int                       @map("balance_after")
+  purchaseAmount Decimal?                  @map("purchase_amount") @db.Decimal(10, 2)
+  locationId     String?                   @map("location_id") @db.Uuid
+  performedById  String?                   @map("performed_by_id") @db.Uuid
+  comment        String?
+  expiresAt      DateTime?                 @map("expires_at") @db.Date
+  createdAt      DateTime                  @default(now()) @map("created_at")
+
+  client      User      @relation("BonusTransactionClient", fields: [clientId], references: [id], onDelete: Cascade)
+  location    Location? @relation(fields: [locationId], references: [id])
+  performedBy User?     @relation("BonusTransactionPerformedBy", fields: [performedById], references: [id])
+
+  @@index([clientId, createdAt(sort: Desc)])
+  @@index([performedById])
+  @@map("bonus_transactions")
+}
+
+// Коды подтверждения для входа по SMS / email.
+model VerificationCode {
+  id        String    @id @default(uuid()) @db.Uuid
+  phone     String?   @db.VarChar(20)
+  email     String?   @db.VarChar(200)
+  codeHash  String    @map("code_hash")
+  attempts  Int       @default(0)
+  expiresAt DateTime  @map("expires_at")
+  consumedAt DateTime? @map("consumed_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+
+  @@index([phone])
+  @@index([email])
+  @@map("verification_codes")
+}
+
+// Позиции каталога (публичная страница "Меню/Услуги").
+model CatalogItem {
+  id          String   @id @default(uuid()) @db.Uuid
+  name        String   @db.VarChar(200)
+  priceLabel  String   @map("price_label") @db.VarChar(100)
+  description String?
+  imageUrl    String?  @map("image_url")
+  isHit       Boolean  @default(false) @map("is_hit")
+  isPublished Boolean  @default(true) @map("is_published")
+  sortOrder   Int      @default(0) @map("sort_order")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@map("catalog_items")
+}
+
+// Баннеры карусели в мобильном приложении.
+model Banner {
+  id          String   @id @default(uuid()) @db.Uuid
+  title       String   @db.VarChar(300)
+  imageUrl    String?  @map("image_url")
+  linkUrl     String?  @map("link_url")
+  isPublished Boolean  @default(false) @map("is_published")
+  sortOrder   Int      @default(0) @map("sort_order")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@map("banners")
+}
+
+// Аудит-лог значимых действий сотрудников и системы. Неизменяемая таблица.
+model ActionLog {
+  id          String   @id @default(uuid()) @db.Uuid
+  actorId     String   @map("actor_id") @db.Uuid
+  action      String   @db.VarChar(100)
+  targetType  String   @map("target_type") @db.VarChar(50)
+  targetId    String?  @map("target_id") @db.Uuid
+  valueBefore Json?    @map("value_before")
+  valueAfter  Json?    @map("value_after")
+  comment     String?
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  actor User @relation(fields: [actorId], references: [id])
+
+  @@map("action_log")
+}
+
+// Хранение refresh-токенов для возможности инвалидации (logout).
+model RefreshToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  tokenHash String    @unique @map("token_hash")
+  expiresAt DateTime  @map("expires_at")
+  revokedAt DateTime? @map("revoked_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("refresh_tokens")
+}
+
+// Единственная строка с редактируемыми текстами главной страницы сайта.
+model SiteContent {
+  id            String   @id @default(uuid()) @db.Uuid
+  heroTitle     String?  @map("hero_title") @db.VarChar(300)
+  heroSubtitle  String?  @map("hero_subtitle")
+  aboutText     String?  @map("about_text")
+  phone         String?  @db.VarChar(30)
+  whatsappPhone String?  @map("whatsapp_phone") @db.VarChar(30)
+  updatedAt     DateTime @updatedAt @map("updated_at")
+  updatedBy     String?  @map("updated_by") @db.Uuid
+
+  updatedByUser User? @relation("SiteContentUpdatedBy", fields: [updatedBy], references: [id])
+
+  @@map("site_content")
+}
+
+// Вопросы и ответы для страницы FAQ публичного сайта.
+model FaqItem {
+  id          String   @id @default(uuid()) @db.Uuid
+  question    String
+  answer      String
+  sortOrder   Int      @default(0) @map("sort_order")
+  isPublished Boolean  @default(true) @map("is_published")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@map("faq_items")
+}
+
+// Общие настройки программы лояльности (singleton).
+model LoyaltyRules {
+  id                   String          @id @default(uuid()) @db.Uuid
+  cashbackPct          Decimal         @default(0) @map("cashback_pct") @db.Decimal(5, 2)
+  bonusLifetimeDays    Int             @default(365) @map("bonus_lifetime_days")
+  redemptionLimit      RedemptionLimit @default(none) @map("redemption_limit")
+  redemptionValue      Decimal?        @map("redemption_value") @db.Decimal(10, 2)
+  burnNotifyDays       Int             @default(7) @map("burn_notify_days")
+  descriptionForClient String?         @map("description_for_client")
+  updatedAt            DateTime        @updatedAt @map("updated_at")
+  updatedBy            String?         @map("updated_by") @db.Uuid
+
+  updatedByUser User? @relation("LoyaltyRulesUpdatedBy", fields: [updatedBy], references: [id])
+
+  @@map("loyalty_rules")
+}
+
+// Заявки с формы "Заказать торт" на публичном сайте.
+model SiteOrder {
+  id                 String          @id @default(uuid()) @db.Uuid
+  clientName         String          @map("client_name") @db.VarChar(200)
+  phone              String          @db.VarChar(20)
+  productDescription String          @map("product_description")
+  desiredDate        DateTime?       @map("desired_date") @db.Date
+  comment            String?
+  status             SiteOrderStatus @default(new)
+  assignedTo         String?         @map("assigned_to") @db.Uuid
+  createdAt          DateTime        @default(now()) @map("created_at")
+  updatedAt          DateTime        @updatedAt @map("updated_at")
+
+  assignedToUser User? @relation("SiteOrderAssignedTo", fields: [assignedTo], references: [id])
+
+  @@map("site_orders")
+}
+
+// Push-рассылки от администраторов.
+model PushCampaign {
+  id              String           @id @default(uuid()) @db.Uuid
+  body            String           @db.VarChar(160)
+  audienceType    PushAudienceType @map("audience_type")
+  audienceGroupId String?          @map("audience_group_id") @db.Uuid
+  audienceUserIds String[]         @map("audience_user_ids") @db.Uuid
+  sentCount       Int              @default(0) @map("sent_count")
+  errorCount      Int              @default(0) @map("error_count")
+  sentById        String?          @map("sent_by_id") @db.Uuid
+  createdAt       DateTime         @default(now()) @map("created_at")
+
+  sentBy        User?          @relation("PushCampaignSentBy", fields: [sentById], references: [id])
+  audienceGroup LoyaltyGroup?  @relation(fields: [audienceGroupId], references: [id])
+  notifications Notification[]
+
+  @@map("push_campaigns")
+}
+
+// In-app уведомления для клиентов (push + автоматические).
+model Notification {
+  id         String   @id @default(uuid()) @db.Uuid
+  userId     String   @map("user_id") @db.Uuid
+  campaignId String?  @map("campaign_id") @db.Uuid
+  body       String
+  isAuto     Boolean  @default(false) @map("is_auto")
+  isRead     Boolean  @default(false) @map("is_read")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  user     User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  campaign PushCampaign? @relation(fields: [campaignId], references: [id])
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@map("notifications")
+}
+
+// Лог сервисных сообщений (SMS/email): коды входа, системные уведомления.
+model ServiceMessage {
+  id               String         @id @default(uuid()) @db.Uuid
+  channel          MessageChannel
+  type             MessageType
+  recipientName    String?        @map("recipient_name") @db.VarChar(200)
+  recipientAddress String         @map("recipient_address") @db.VarChar(200)
+  status           MessageStatus  @default(pending)
+  errorCode        String?        @map("error_code") @db.VarChar(50)
+  errorMessage     String?        @map("error_message")
+  createdAt        DateTime       @default(now()) @map("created_at")
+  deliveredAt      DateTime?      @map("delivered_at")
+
+  @@index([channel, status, createdAt(sort: Desc)])
+  @@map("service_messages")
+}
